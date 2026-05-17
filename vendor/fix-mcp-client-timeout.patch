@@ -1,0 +1,20 @@
+diff --git a/server.py b/server.py
+index 842fc95..9c3bf4b 100644
+--- a/server.py
++++ b/server.py
+@@ -32,7 +32,6 @@ from toio.cube.api.configuration import (
+     MagneticSensorCondition,
+ )
+ 
+-# Configure logging
+ logging.basicConfig(
+     level=logging.CRITICAL,
+     format="%(message)s",
+@@ -117,6 +116,7 @@ class CubeManager:
+             # Connect to the device
+             cube = ToioCoreCube(target_device.interface)
+             await cube.connect()
++            await asyncio.sleep(0.1)  # これが無いとMCP Clientへ処理を返さなくなる
+ 
+             # Generate a cube ID and store the cube
+             cube_id = f"cube_{len(self._cubes) + 1}"
