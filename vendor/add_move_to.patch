@@ -1,0 +1,509 @@
+diff --git a/server.py b/server.py
+index 842fc95..94a134c 100644
+--- a/server.py
++++ b/server.py
+@@ -7,11 +7,12 @@ toio-mcp server - MCP server for toio Core Cube
+ import asyncio
+ import logging
+ import sys
+-from typing import Dict, List, Optional, Any, Union, Sequence
++from logging.handlers import RotatingFileHandler
++from typing import Dict, List, Optional, Any, Union, Sequence, Callable
+ 
+ import typer
+ from rich.logging import RichHandler
+-from mcp.server.fastmcp import FastMCP
++from mcp.server.fastmcp import FastMCP, Context
+ from toio.cube import ToioCoreCube
+ from toio.scanner import BLEScanner
+ from toio.cube.api.id_information import PositionId, StandardId, PositionIdMissed, StandardIdMissed
+@@ -26,21 +27,62 @@ from toio.cube.api.sensor import (
+     PostureAngleEulerData,
+     PostureAngleQuaternionsData,
+     PostureAngleHighPrecisionEulerData,
++    Sensor,
+ )
+ from toio.cube.api.configuration import (
+     MagneticSensorFunction,
+     MagneticSensorCondition,
+ )
+-
+-# Configure logging
+-logging.basicConfig(
+-    level=logging.CRITICAL,
+-    format="%(message)s",
+-    datefmt="[%X]",
+-    # handlers=[RichHandler(rich_tracebacks=True)],
+-    handlers=[logging.StreamHandler(sys.stderr)]
++from toio.cube.api.motor import (
++    MovementType,
++    Speed,
++    TargetPosition,
++    ResponseMotorControlTarget,
++    MotorResponseCode,
++    Motor,
+ )
+-logger = logging.getLogger("toio-mcp")
++
++# =============================================
++# Logging configuration (file + rotation)
++# =============================================
++
++def _setup_logging(debug: bool = False):
++    """Setup logging with file rotation (max 1 backup file)"""
++    log_file = "toio-mcp.log"
++    max_bytes = 5 * 1024 * 1024  # 5MB
++    backup_count = 1             # 最大1個のバックアップのみ保持
++
++    formatter = logging.Formatter(
++        fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
++        datefmt="%Y-%m-%d %H:%M:%S"
++    )
++
++    # ルートロガーを設定
++    root_logger = logging.getLogger()
++    root_logger.setLevel(logging.INFO if not debug else logging.DEBUG)
++
++    # 既存のハンドラをクリア（重複防止）
++    root_logger.handlers.clear()
++
++    # ファイル出力（ローテーション）
++    file_handler = RotatingFileHandler(
++        log_file,
++        maxBytes=max_bytes,
++        backupCount=backup_count,
++        encoding="utf-8"
++    )
++    file_handler.setFormatter(formatter)
++    root_logger.addHandler(file_handler)
++
++    # stderrにも出力（MCPクライアントと干渉しにくいよう最小限に）
++    stderr_handler = logging.StreamHandler(sys.stderr)
++    stderr_handler.setFormatter(formatter)
++    root_logger.addHandler(stderr_handler)
++
++    return logging.getLogger("toio-mcp")
++
++
++logger = _setup_logging()
+ 
+ 
+ #################################################
+@@ -57,6 +99,15 @@ class CubeManager:
+         self._cubes: Dict[str, ToioCoreCube] = {}
+         self._device_map: Dict[str, str] = {}  # device_id -> cube_id
+ 
++        # move_to関連
++        self._move_tasks: Dict[str, asyncio.Task] = {}
++        self._move_status: Dict[str, Dict[str, Any]] = {}
++        self._move_contexts: Dict[str, Optional[Context]] = {}   # cube_id -> Context
++        self._notification_callback: Optional[Callable[[str, Dict[str, Any]], Any]] = None
++
++                # ダブルタップ検知用
++        self._motion_handlers: Dict[str, Callable] = {}
++
+     async def scan_cubes(self, num: int = 1, timeout: float = 5.0) -> List[Dict[str, str]]:
+         """
+         Scan for toio Core Cubes
+@@ -117,18 +168,46 @@ class CubeManager:
+             # Connect to the device
+             cube = ToioCoreCube(target_device.interface)
+             await cube.connect()
++            await asyncio.sleep(0.1)  # これが無いとMCP Clientへ処理を返さなくなる
+ 
+-            # Generate a cube ID and store the cube
++                        # Generate a cube ID and store the cube
+             cube_id = f"cube_{len(self._cubes) + 1}"
+             self._cubes[cube_id] = cube
+             self._device_map[device_id] = cube_id
+ 
++            # ダブルタップ検知用のモーション通知ハンドラを登録
++            await self._register_double_tap_handler(cube_id)
++
+             logger.info(f"Connected to cube with ID: {cube_id}")
+             return cube_id
++
+         except Exception as e:
+             logger.error(f"Error connecting to toio Core Cube: {e}")
+             raise
+ 
++    async def _register_double_tap_handler(self, cube_id: str):
++        """Register motion notification handler to detect double taps"""
++        cube = self._cubes.get(cube_id)
++        if cube is None:
++            return
++
++        def motion_handler(payload: bytearray):
++            try:
++                data = Sensor.is_my_data(payload)
++                if isinstance(data, MotionDetectionData):
++                    if getattr(data, "double_tap", False):
++                        logger.info(f"[Double Tap Detected] cube_id={cube_id}", flush=True)
++            except Exception as e:
++                logger.debug(f"Error in motion handler for {cube_id}: {e}")
++
++        self._motion_handlers[cube_id] = motion_handler
++
++        try:
++            await cube.api.sensor.register_notification_handler(motion_handler)
++            logger.info(f"Motion notification handler registered for double tap detection: {cube_id}")
++        except Exception as e:
++            logger.error(f"Failed to register motion handler for {cube_id}: {e}")
++
+     async def disconnect_cube(self, cube_id: str) -> bool:
+         """
+         Disconnect from a toio Core Cube
+@@ -146,6 +225,15 @@ class CubeManager:
+                 return False
+ 
+             cube = self._cubes[cube_id]
++
++            # ダブルタップ検知ハンドラを解除
++            if cube_id in self._motion_handlers:
++                try:
++                    await cube.api.sensor.unregister_notification_handler(self._motion_handlers[cube_id])
++                except Exception:
++                    pass
++                del self._motion_handlers[cube_id]
++
+             await cube.disconnect()
+ 
+             # Remove the cube from the dictionaries
+@@ -195,6 +283,212 @@ class CubeManager:
+         for cube_id in cube_ids:
+             await self.disconnect_cube(cube_id)
+ 
++    # =============================================
++    # move_to related methods
++    # =============================================
++
++    async def move_to(
++        self,
++        cube_id: str,
++        target_x: int,
++        target_y: int,
++        target_angle: int = 0,
++        timeout: int = 10,
++        speed: int = 80,
++        context: Optional[Context] = None,
++    ) -> Dict[str, Any]:
++        """
++        非同期で指定位置へ移動する。
++        即座に返却し、完了時に通知を送信する。
++        """
++        if cube_id not in self._cubes:
++            return {"error": f"Cube with ID {cube_id} not found"}
++
++        # すでに移動中の場合はキャンセル
++        if cube_id in self._move_tasks:
++            logger.info(f"Canceling previous move task for {cube_id}")
++            self._move_tasks[cube_id].cancel()
++            try:
++                await self._move_tasks[cube_id]
++            except asyncio.CancelledError:
++                pass
++            self._move_tasks.pop(cube_id, None)
++
++        # ステータス初期化
++        move_id = f"{cube_id}_{int(asyncio.get_event_loop().time())}"
++        self._move_status[cube_id] = {
++            "move_id": move_id,
++            "status": "moving",
++            "target": {"x": target_x, "y": target_y, "angle": target_angle},
++            "started_at": asyncio.get_event_loop().time(),
++        }
++
++        # Contextを保存（通知送信用）
++        self._move_contexts[cube_id] = context
++
++        # バックグラウンドタスク起動
++        task = asyncio.create_task(
++            self._execute_move_to(cube_id, target_x, target_y, target_angle, timeout, speed, move_id)
++        )
++        self._move_tasks[cube_id] = task
++
++        return {
++            "started": True,
++            "cube_id": cube_id,
++            "move_id": move_id,
++            "target": {"x": target_x, "y": target_y, "angle": target_angle},
++        }
++
++    async def _execute_move_to(
++        self,
++        cube_id: str,
++        target_x: int,
++        target_y: int,
++        target_angle: int,
++        timeout: int,
++        speed: int,
++        move_id: str,
++    ) -> None:
++        """
++        実際の移動処理（バックグラウンドで実行）
++        """
++        cube = self._cubes.get(cube_id)
++        if cube is None:
++            await self._notify_move_result(cube_id, move_id, "error", "Cube not found")
++            return
++
++        response_queue: asyncio.Queue[ResponseMotorControlTarget] = asyncio.Queue()
++
++        def motor_response_handler(payload: bytearray):
++            response = Motor.is_my_data(payload)
++            if isinstance(response, ResponseMotorControlTarget):
++                try:
++                    response_queue.put_nowait(response)
++                except asyncio.QueueFull:
++                    pass
++
++        handler_registered = False
++        try:
++            # 正しいハンドラ登録方法
++            await cube.api.motor.register_notification_handler(motor_response_handler)
++            handler_registered = True
++
++            # 目標位置パラメータを作成
++            target = TargetPosition.from_int(
++                x=target_x,
++                y=target_y,
++                angle=target_angle,
++                rotation_option=0,  # AbsoluteOptimal
++            )
++            speed_param = Speed(max=speed, speed_change_type=0)  # Constant
++
++            # 移動命令を送信（motor_control_targetは即時返却）
++            await cube.api.motor.motor_control_target(
++                timeout=timeout,
++                movement_type=MovementType.Linear,  # 直進移動に変更（停止精度向上のため）
++                speed=speed_param,
++                target=target,
++            )
++
++            logger.info(f"move_to started: cube={cube_id} -> ({target_x}, {target_y}, {target_angle})")
++
++            # レスポンスを待つ（タイムアウトはtoio本体側でもかかるが、念のため）
++            try:
++                response = await asyncio.wait_for(response_queue.get(), timeout=timeout + 2)
++            except asyncio.TimeoutError:
++                await self._notify_move_result(cube_id, move_id, "timeout", "Client-side timeout")
++                return
++
++            # 結果判定
++            if response.response_code == MotorResponseCode.SUCCESS:
++                await self._notify_move_result(cube_id, move_id, "completed", "SUCCESS")
++            elif response.response_code == MotorResponseCode.ERROR_TIMEOUT:
++                await self._notify_move_result(cube_id, move_id, "timeout", "ERROR_TIMEOUT")
++            elif response.response_code == MotorResponseCode.ERROR_ID_MISSED:
++                await self._notify_move_result(cube_id, move_id, "error", "ERROR_ID_MISSED (position lost)")
++            else:
++                await self._notify_move_result(
++                    cube_id, move_id, "error", str(response.response_code)
++                )
++
++        except Exception as e:
++            logger.error(f"Error during move_to for {cube_id}: {e}")
++            await self._notify_move_result(cube_id, move_id, "error", str(e))
++        finally:
++            if handler_registered:
++                try:
++                    # 正しい解除方法
++                    await cube.api.motor.unregister_notification_handler(motor_response_handler)
++                except Exception:
++                    pass
++            self._move_tasks.pop(cube_id, None)
++
++    async def _notify_move_result(
++        self, cube_id: str, move_id: str, status: str, reason: str
++    ) -> None:
++        """
++        移動完了時に通知を送信（MCP Notification優先）
++        """
++        result = {
++            "cube_id": cube_id,
++            "move_id": move_id,
++            "status": status,
++            "reason": reason,
++        }
++
++        if cube_id in self._move_status:
++            self._move_status[cube_id]["status"] = status
++            self._move_status[cube_id]["completed_at"] = asyncio.get_event_loop().time()
++
++        logger.info(f"move_to result: {result}")
++
++        # Context経由でMCP Notificationを送信（最も確実）
++        ctx = self._move_contexts.get(cube_id)
++        if ctx and hasattr(ctx, "session") and ctx.session:
++            try:
++                await ctx.session.send_notification(
++                    "notifications/toio/move_completed",
++                    result
++                )
++                logger.info(f"MCP Notification sent: notifications/toio/move_completed")
++            except Exception as e:
++                logger.error(f"Failed to send MCP notification via context: {e}")
++
++        # フォールバック
++        if self._notification_callback:
++            try:
++                await self._notification_callback("notifications/toio/move_completed", result)
++            except Exception as e:
++                logger.error(f"Failed to send notification: {e}")
++
++        # Contextをクリア
++        self._move_contexts.pop(cube_id, None)
++
++    def get_move_status(self, cube_id: str) -> Dict[str, Any]:
++        """
++        現在の移動状態を取得（任意で使用）
++        """
++        return self._move_status.get(cube_id, {"status": "no_move"})
++
++    async def cancel_move(self, cube_id: str) -> Dict[str, Any]:
++        """
++        移動をキャンセル
++        """
++        if cube_id not in self._move_tasks:
++            return {"cancelled": False, "reason": "No active move"}
++
++        self._move_tasks[cube_id].cancel()
++        try:
++            await self._move_tasks[cube_id]
++        except asyncio.CancelledError:
++            pass
++        self._move_tasks.pop(cube_id, None)
++
++        if cube_id in self._move_status:
++            self._move_status[cube_id]["status"] = "cancelled"
++
++        return {"cancelled": True, "cube_id": cube_id}
++
+ 
+ #################################################
+ # Tool functions
+@@ -829,6 +1123,40 @@ def _turn_off_indicator_wrapper(cube_manager: CubeManager):
+     return wrapper
+ 
+ 
++def _move_to_wrapper(cube_manager: CubeManager):
++    async def wrapper(
++        cube_id: str,
++        target_x: int,
++        target_y: int,
++        target_angle: int = 0,
++        timeout: int = 10,
++        speed: int = 80,
++        ctx: Context = None,
++    ) -> Dict[str, Any]:
++        return await cube_manager.move_to(
++            cube_id=cube_id,
++            target_x=target_x,
++            target_y=target_y,
++            target_angle=target_angle,
++            timeout=timeout,
++            speed=speed,
++            context=ctx,
++        )
++    return wrapper
++
++
++def _get_move_status_wrapper(cube_manager: CubeManager):
++    async def wrapper(cube_id: str) -> Dict[str, Any]:
++        return cube_manager.get_move_status(cube_id)
++    return wrapper
++
++
++def _cancel_move_wrapper(cube_manager: CubeManager):
++    async def wrapper(cube_id: str) -> Dict[str, Any]:
++        return await cube_manager.cancel_move(cube_id)
++    return wrapper
++
++
+ #################################################
+ # ToioMCPServer class
+ #################################################
+@@ -842,9 +1170,16 @@ class ToioMCPServer:
+         """Initialize ToioMCPServer"""
+         self.cube_manager = CubeManager()
+         self.server = FastMCP(name="toio-mcp")
++
++        # move_to完了時の通知を送るコールバックを設定
++        self.cube_manager._notification_callback = self._send_notification
++
+         # Register tools
+         self._register_tools()
+ 
++        # MCPセッション（通知送信用）
++        self._session = None
++
+     def _register_tools(self):
+         """Register all tools with the MCP server"""
+         # Scanner tools
+@@ -964,6 +1299,25 @@ class ToioMCPServer:
+             description="Turn off LED indicator on a toio Core Cube"
+         )
+ 
++        # move_to related tools
++        self.server.add_tool(
++            _move_to_wrapper(self.cube_manager),
++            name="move_to",
++            description="Move the toio Core Cube to a specific position using motor_control_target (non-blocking)"
++        )
++
++        self.server.add_tool(
++            _get_move_status_wrapper(self.cube_manager),
++            name="get_move_status",
++            description="Get the current status of a move_to operation"
++        )
++
++        self.server.add_tool(
++            _cancel_move_wrapper(self.cube_manager),
++            name="cancel_move",
++            description="Cancel an ongoing move_to operation"
++        )
++
+     def start(self):
+         """Start the MCP server"""
+         self.server.run(transport='stdio')
+@@ -972,6 +1326,27 @@ class ToioMCPServer:
+         """Stop the MCP server"""
+         await self.cube_manager.disconnect_all()
+ 
++    async def _send_notification(self, method: str, params: Dict[str, Any]) -> None:
++        """
++        MCP Notificationを送信する（move_to完了通知など）
++        現在のところ、可能な限りセッション経由で送信を試みる。
++        """
++        logger.info(f"[Notification] {method}: {params}")
++
++        # 可能な限り通知を送る（将来的に改善余地あり）
++        try:
++            # FastMCPの内部セッションにアクセスを試みる
++            if hasattr(self.server, "_mcp_server"):
++                mcp_server = getattr(self.server, "_mcp_server")
++                if hasattr(mcp_server, "session") and mcp_server.session:
++                    await mcp_server.session.send_notification(method, params)
++                    return
++        except Exception as e:
++            logger.warning(f"Failed to send MCP notification via session: {e}")
++
++        # フォールバック：ログ出力のみ（クライアントがログを拾える場合）
++        logger.info(f"MCP Notification (fallback): {method} -> {params}")
++
+ 
+ #################################################
+ # CLI interface
+@@ -988,8 +1363,11 @@ def main(
+     """
+     Start the toio-mcp server
+     """
++    # ログ設定を再初期化（debugフラグを反映）
++    global logger
++    logger = _setup_logging(debug=debug)
++
+     if debug:
+-        logging.getLogger().setLevel(logging.CRITICAL)
+         logger.debug("Debug logging enabled")
+ 
+     logger.info(f"Starting toio-mcp server on {host}:{port}")
